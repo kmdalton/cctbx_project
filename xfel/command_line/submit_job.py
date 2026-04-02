@@ -322,21 +322,98 @@ def do_submit(command, submit_path, stdoutdir, mp_params, log_name="log.out", er
 
     return get_submission_id(result, mp_params.method)
 
+def do_submit_array(tasks, array_submit_path, common_log_dir, mp_params):
+  """Submit multiple commands as a single Slurm job array.
+
+  tasks             : list of (command, stdoutdir, job_name) tuples, one per run
+  array_submit_path : path for the generated dispatcher bash script
+  common_log_dir    : directory used for Slurm's own per-task %a-indexed logs
+  mp_params         : mp phil params object (mp.method must be 'slurm')
+
+  Returns a list of submission_id strings in "JOBID_INDEX" format,
+  e.g. ["12345_0", "12345_1", ...], one per task.
+  """
+  import stat as _stat
+  assert mp_params.method == 'slurm', "do_submit_array requires method=slurm"
+  N = len(tasks)
+  assert N > 0
+
+  if not os.path.exists(common_log_dir):
+    os.makedirs(common_log_dir)
+
+  commands   = [t[0] for t in tasks]
+  stdoutdirs = [t[1] for t in tasks]
+  job_name   = tasks[0][2]  # use first run's job name for the whole array
+
+  lines = ["#!/bin/bash"]
+
+  nproc_str = "#SBATCH --nodes %d" % mp_params.nnodes
+  if mp_params.nproc_per_node:
+    nproc_str += "\n#SBATCH --ntasks-per-node=%d" % mp_params.nproc_per_node
+  lines.append(nproc_str)
+  lines.append("#SBATCH --array=0-%d" % (N - 1))
+  lines.append("#SBATCH --output=%s" % os.path.join(common_log_dir, "slurm_%a.log"))
+  lines.append("#SBATCH --error=%s"  % os.path.join(common_log_dir, "slurm_%a.err"))
+  if mp_params.queue and mp_params.queue.strip():
+    lines.append("#SBATCH --partition %s" % mp_params.queue.strip())
+  if mp_params.wall_time is not None:
+    h, m = mp_params.wall_time // 60, mp_params.wall_time % 60
+    lines.append("#SBATCH --time=%02d:%02d:00" % (h, m))
+  if mp_params.memory is not None:
+    lines.append("#SBATCH --mem=%dmb" % mp_params.memory)
+  if job_name is not None:
+    lines.append("#SBATCH --job-name=%s" % job_name)
+  for opt in mp_params.extra_options:
+    lines.append("#SBATCH %s" % opt)
+
+  lines.append("")
+  for env in mp_params.env_script:
+    if env:
+      lines.append("source %s" % env)
+
+  # bash array of per-run stdout directories
+  lines.append("\ndeclare -a STDOUTS=(")
+  for d in stdoutdirs:
+    lines.append('  "%s"' % os.path.join(d, "out.log"))
+  lines.append(")")
+
+  # bash array of per-run commands (escape embedded double-quotes)
+  lines.append("\ndeclare -a COMMANDS=(")
+  for cmd in commands:
+    lines.append('  "%s"' % cmd.replace('"', '\\"'))
+  lines.append(")")
+
+  lines.append('\nexec > "${STDOUTS[$SLURM_ARRAY_TASK_ID]}" 2>&1')
+  lines.append('eval "${COMMANDS[$SLURM_ARRAY_TASK_ID]}"')
+
+  with open(array_submit_path, 'w') as f:
+    f.write("\n".join(lines) + "\n")
+  st = os.stat(array_submit_path)
+  os.chmod(array_submit_path, st.st_mode | _stat.S_IXUSR)
+
+  result = easy_run.fully_buffered(command="sbatch %s" % array_submit_path)
+  try:
+    result.raise_if_errors()
+  except Exception as e:
+    if "Warning: job being submitted without an AFS token." not in str(e):
+      raise
+  array_job_id = result.stdout_lines[0].split()[-1].strip()
+
+  return ["%s_%d" % (array_job_id, i) for i in range(N)]
+
+
 class Script(object):
   """ Script to submit XFEL data for processing"""
   def __init__(self):
     pass
 
-  def run(self, argv = None):
-    """ Set up run folder and submit the job. """
+  def prepare(self, argv=None):
+    """Set up run folder and return job parameters without submitting.
+
+    Returns (command, submit_path, stdoutdir, params, job_name).
+    """
     if argv is None:
       argv = sys.argv[1:]
-
-    if len(argv) == 0 or "-h" in argv or "--help" in argv or "-c" in argv:
-      print(help_str)
-      print("Showing phil parameters:")
-      print(phil_scope.as_str(attributes_level = 2))
-      return
 
     user_phil = []
     dispatcher_args = []
@@ -473,8 +550,24 @@ class Script(object):
 
     job_name = "r%s"%params.input.run_num
 
-    submission_id = do_submit(command, submit_path, stdoutdir, params.mp, log_name="log.out", err_name="err.out", job_name=job_name, dry_run=params.dry_run)
-    print("Job submitted.  Output in", trialdir)
+    return command, submit_path, stdoutdir, params, job_name
+
+  def run(self, argv = None):
+    """ Set up run folder and submit the job. """
+    if argv is None:
+      argv = sys.argv[1:]
+
+    if len(argv) == 0 or "-h" in argv or "--help" in argv or "-c" in argv:
+      print(help_str)
+      print("Showing phil parameters:")
+      print(phil_scope.as_str(attributes_level = 2))
+      return
+
+    command, submit_path, stdoutdir, params, job_name = self.prepare(argv)
+    submission_id = do_submit(command, submit_path, stdoutdir, params.mp,
+                              log_name="log.out", err_name="err.out",
+                              job_name=job_name, dry_run=params.dry_run)
+    print("Job submitted.  Output in", os.path.dirname(submit_path))
     return submission_id
 
 if __name__ == "__main__":

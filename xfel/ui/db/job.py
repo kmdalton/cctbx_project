@@ -451,6 +451,265 @@ class IndexingJob(Job):
       args.append(self.run.path)
     return submit_script().run(args)
 
+  def prepare_submit(self, previous_job=None):
+    """Prepare all job files and return (command, submit_path, stdoutdir, params, job_name)
+    without actually submitting to the queue.  Used by submit_indexing_jobs_as_array()."""
+    import libtbx.load_env
+    configs_dir = os.path.join(settings_dir, "cfgs")
+    if not os.path.exists(configs_dir):
+      os.makedirs(configs_dir)
+    identifier_string = self.get_identifier_string()
+
+    target_phil_path = os.path.join(configs_dir, identifier_string + "_params.phil")
+    dispatcher = self.app.params.dispatcher
+    phil_str = self.trial.target_phil_str
+    if phil_str is None: phil_str = ""
+    if self.rungroup.extra_phil_str is not None:
+      phil_str += "\n" + self.rungroup.extra_phil_str
+
+    from xfel.ui import load_phil_scope_from_dispatcher
+    if dispatcher == "cxi.xtc_process":
+      image_format = 'pickle'
+    else:
+      orig_phil_scope = load_phil_scope_from_dispatcher(dispatcher)
+      if os.path.isfile(dispatcher):
+        dispatcher = 'libtbx.python ' + dispatcher
+      if self.rungroup.two_theta_low is not None or self.rungroup.two_theta_high is not None:
+        override_str = """
+        radial_average {
+          enable = True
+          show_plots = False
+          verbose = False
+          output_bins = False
+          mask = %s
+        }
+        """%(self.rungroup.untrusted_pixel_mask_path)
+        phil_scope = orig_phil_scope.fetch(parse(override_str))
+      else:
+        phil_scope = orig_phil_scope
+
+      trial_params = phil_scope.fetch(parse(phil_str)).extract()
+
+      image_format = self.rungroup.format
+      mode = get_image_mode(self.rungroup)
+
+      if hasattr(trial_params, 'format'):
+        trial_params.format.file_format = image_format
+        trial_params.format.cbf.mode = mode
+
+      if hasattr(trial_params.indexing.stills, 'known_orientations') and \
+         len(trial_params.indexing.stills.known_orientations) == 1:
+        try:
+          ko_trial, ko_rungroup = trial_params.indexing.stills.known_orientations[0].split('_')
+          ko_trial = self.app.get_trial(trial_number=int(ko_trial))
+          ko_rungroup = self.app.get_rungroup(int(ko_rungroup.lstrip('rg')))
+        except (IndexError, ValueError):
+          pass
+        else:
+          ko_run_path = get_run_path(self.app.params.output_folder, ko_trial, ko_rungroup, self.run)
+          ko_wildcard = trial_params.output.refined_experiments_filename.replace('%s', '*')
+          trial_params.indexing.stills.known_orientations[0] = os.path.join(ko_run_path, 'out', ko_wildcard)
+
+    if self.rungroup.calib_dir is not None or self.rungroup.config_str is not None or dispatcher == 'cxi.xtc_process' or image_format == 'pickle':
+      config_path = os.path.join(configs_dir, identifier_string + ".cfg")
+    else:
+      config_path = None
+
+    if hasattr(trial_params.dispatch, 'process_percent'):
+      trial_params.dispatch.process_percent = self.trial.process_percent
+
+    d = dict(
+      address                   = self.rungroup.detector_address,
+      default_calib_dir         = libtbx.env.find_in_repositories("xfel/metrology/CSPad/run4/CxiDs1.0_Cspad.0"),
+      dark_avg_path             = self.rungroup.dark_avg_path,
+      dark_stddev_path          = self.rungroup.dark_stddev_path,
+      untrusted_pixel_mask_path = self.rungroup.untrusted_pixel_mask_path,
+      detz_parameter            = self.rungroup.detz_parameter,
+      gain_map_path             = self.rungroup.gain_map_path,
+      gain_mask_level           = self.rungroup.gain_mask_level,
+      beamx                     = self.rungroup.beamx,
+      beamy                     = self.rungroup.beamy,
+      energy                    = self.rungroup.energy,
+      binning                   = self.rungroup.binning,
+      two_theta_low             = self.rungroup.two_theta_low,
+      two_theta_high            = self.rungroup.two_theta_high,
+      dry_run                   = self.app.params.dry_run,
+      dispatcher                = dispatcher,
+      cfg                       = config_path,
+      experiment                = self.app.params.facility.lcls.experiment,
+      run_num                   = self.run.run,
+      output_dir                = self.app.params.output_folder,
+      use_ffb                   = self.app.params.facility.lcls.use_ffb,
+      trial                     = self.trial.trial,
+      rungroup                  = self.rungroup.rungroup_id,
+      experiment_tag            = self.app.params.experiment_tag,
+      calib_dir                 = self.rungroup.calib_dir,
+      nproc                     = self.app.params.mp.nproc,
+      nnodes                    = self.app.params.mp.nnodes_index or self.app.params.mp.nnodes,
+      nproc_per_node            = self.app.params.mp.nproc_per_node,
+      queue                     = self.app.params.mp.queue or None,
+      env_script                = self.app.params.mp.env_script[0] if self.app.params.mp.env_script is not None and len(self.app.params.mp.env_script) > 0 and len(self.app.params.mp.env_script[0]) > 0 else None,
+      phenix_script             = self.app.params.mp.phenix_script[0] if self.app.params.mp.phenix_script is not None and len(self.app.params.mp.phenix_script) > 0 and len(self.app.params.mp.phenix_script[0]) > 0 else None,
+      method                    = self.app.params.mp.method,
+      wall_time                 = self.app.params.mp.wall_time,
+      htcondor_executable_path  = self.app.params.mp.htcondor.executable_path,
+      nersc_shifter_image       = self.app.params.mp.shifter.shifter_image,
+      sbatch_script_template    = self.app.params.mp.shifter.sbatch_script_template,
+      srun_script_template      = self.app.params.mp.shifter.srun_script_template,
+      nersc_partition           = self.app.params.mp.shifter.partition,
+      nersc_jobname             = self.app.params.mp.shifter.jobname,
+      nersc_project             = self.app.params.mp.shifter.project,
+      nersc_constraint          = self.app.params.mp.shifter.constraint,
+      nersc_reservation         = self.app.params.mp.shifter.reservation,
+      nersc_staging             = self.app.params.mp.shifter.staging,
+      target                    = target_phil_path,
+      host                      = self.app.params.db.host,
+      dbname                    = self.app.params.db.name,
+      user                      = self.app.params.db.user,
+      port                      = self.app.params.db.port,
+      use_mpi                   = self.app.params.mp.method != 'local' or (self.app.params.mp.method == 'local' and self.app.params.facility.name == 'lcls'),
+      mpi_command               = self.app.params.mp.mpi_command,
+      extra_options             = "\n".join(["extra_options = %s"%opt for opt in self.app.params.mp.extra_options]),
+    )
+    if self.app.params.mp.method == 'sge':
+      d['use_mpi'] = False
+    if self.app.params.db.password is not None and len(self.app.params.db.password) == 0:
+      d['password'] = None
+    else:
+      d['password'] = self.app.params.db.password
+
+    phil = open(target_phil_path, "w")
+
+    if dispatcher == 'cxi.xtc_process':
+      phil.write(phil_str)
+    else:
+      extra_scope = None
+      if hasattr(trial_params, 'format'):
+        if image_format == "cbf":
+          trial_params.input.address = self.rungroup.detector_address
+          trial_params.format.cbf.detz_offset = self.rungroup.detz_parameter
+          trial_params.format.cbf.override_energy = self.rungroup.energy
+          trial_params.format.cbf.invalid_pixel_mask = self.rungroup.untrusted_pixel_mask_path
+          if mode == 'cspad':
+            trial_params.format.cbf.cspad.gain_mask_value = self.rungroup.gain_mask_level
+          elif mode == 'rayonix':
+            trial_params.format.cbf.rayonix.bin_size = self.rungroup.binning
+            trial_params.format.cbf.rayonix.override_beam_x = self.rungroup.beamx
+            trial_params.format.cbf.rayonix.override_beam_y = self.rungroup.beamy
+
+        if trial_params.input.known_orientations_folder is not None:
+          trial_params.input.known_orientations_folder = trial_params.input.known_orientations_folder.format(run=self.run.run)
+      else:
+        if trial_params.spotfinder.lookup.mask is None:
+          trial_params.spotfinder.lookup.mask = self.rungroup.untrusted_pixel_mask_path
+        if trial_params.integration.lookup.mask is None:
+          trial_params.integration.lookup.mask = self.rungroup.untrusted_pixel_mask_path
+
+        if self.app.params.facility.name == 'lcls':
+          locator_path = os.path.join(configs_dir, identifier_string + ".loc")
+          write_xtc_locator(locator_path, self.app.params, self.run, self.rungroup)
+          if mode == 'rayonix':
+            from xfel.cxi.cspad_ana import rayonix_tbx
+            pixel_size = rayonix_tbx.get_rayonix_pixel_size(self.rungroup.binning)
+            extra_scope = parse("geometry { detector { panel { origin = (%f, %f, %f) } } }"%(-self.rungroup.beamx * pixel_size,
+                                                                                              self.rungroup.beamy * pixel_size,
+                                                                                             -self.rungroup.detz_parameter))
+          d['locator'] = locator_path
+        else:
+          d['locator'] = None
+
+      if self.rungroup.two_theta_low is not None or self.rungroup.two_theta_high is not None:
+        try:
+          trial_params.radial_average.two_theta_low = self.rungroup.two_theta_low
+          trial_params.radial_average.two_theta_high = self.rungroup.two_theta_high
+        except AttributeError:
+          pass
+
+      working_phil = phil_scope.format(python_object=trial_params)
+      if extra_scope:
+        working_phil = working_phil.fetch(extra_scope)
+      diff_phil = orig_phil_scope.fetch_diff(source=working_phil)
+
+      phil.write(diff_phil.as_str())
+    phil.close()
+
+    if config_path is not None:
+      if dispatcher != 'cxi.xtc_process':
+        d['untrusted_pixel_mask_path'] = None
+
+      config_str = "[psana]\n"
+      if self.rungroup.calib_dir is not None:
+        config_str += "calib-dir=%s\n"%self.rungroup.calib_dir
+      modules = []
+      if self.rungroup.config_str is not None:
+        for line in self.rungroup.config_str.split("\n"):
+          if line.startswith('['):
+            modules.append(line.lstrip('[').rstrip(']'))
+      if dispatcher == 'cxi.xtc_process':
+        modules.insert(0, 'my_ana_pkg.mod_radial_average')
+        modules.extend(['my_ana_pkg.mod_hitfind:index','my_ana_pkg.mod_dump:index'])
+      elif image_format == 'pickle':
+        modules.insert(0, 'my_ana_pkg.mod_radial_average')
+        modules.extend(['my_ana_pkg.mod_image_dict'])
+      if self.app.params.facility.lcls.dump_shots:
+        modules.insert(0, 'my_ana_pkg.mod_dump:shot')
+
+      if len(modules) > 0:
+        config_str += "modules = %s\n"%(" ".join(modules))
+
+      if self.rungroup.config_str is not None:
+        config_str += self.rungroup.config_str + "\n"
+
+      if dispatcher == 'cxi.xtc_process' or image_format == 'pickle':
+        d['address'] = d['address'].replace('.','-').replace(':','|')
+        if dispatcher == 'cxi.xtc_process':
+          template = open(os.path.join(libtbx.env.find_in_repositories("xfel/ui/db/cfgs"), "index_all.cfg"))
+        elif image_format == 'pickle':
+          template = open(os.path.join(libtbx.env.find_in_repositories("xfel/ui/db/cfgs"), "image_dict.cfg"))
+        for line in template.readlines():
+          config_str += line.format(**d)
+        template.close()
+        d['address'] = self.rungroup.detector_address
+
+      cfg = open(config_path, 'w')
+      cfg.write(config_str)
+      cfg.close()
+
+      if dispatcher != 'cxi.xtc_process':
+        d['untrusted_pixel_mask_path'] = self.rungroup.untrusted_pixel_mask_path
+
+    submit_phil_path = os.path.join(configs_dir, identifier_string + "_submit.phil")
+    submit_root = libtbx.env.find_in_repositories("xfel/ui/db/cfgs")
+    if dispatcher in ['cxi.xtc_process', 'cctbx.xfel.xtc_process']:
+      template = open(os.path.join(submit_root, "submit_xtc_process.phil"))
+    else:
+      test_root = os.path.join(submit_root, "submit_" + dispatcher + ".phil")
+      if os.path.exists(test_root):
+        template = open(test_root)
+      else:
+        if hasattr(trial_params, 'format'):
+          template = open(os.path.join(submit_root, "submit_xtc_process.phil"))
+        else:
+          template = open(os.path.join(submit_root, "submit_xfel_process.phil"))
+    phil = open(submit_phil_path, "w")
+
+    if dispatcher == 'cxi.xtc_process':
+      d['target'] = None
+
+    for line in template.readlines():
+      phil.write(line.format(**d))
+
+    d['target'] = target_phil_path
+
+    template.close()
+    phil.close()
+
+    from xfel.command_line.submit_job import Script as submit_script
+    args = [submit_phil_path]
+    if self.app.params.facility.name not in ['lcls']:
+      args.append(self.run.path)
+    return submit_script().prepare(args)
+
   def delete(self, output_only=False):
     if self.status not in finished_job_statuses:
       print("Job is not finished (status = %s)"%self.status)
@@ -950,6 +1209,32 @@ class PhenixJob(Job):
 
 # Support classes and functions for job submission
 
+def submit_indexing_jobs_as_array(group_jobs, app):
+  """Submit a list of IndexingJob objects (all same trial+rungroup) as one Slurm job array.
+
+  Returns a list of submission_id strings in "JOBID_INDEX" format,
+  one per job, in the same order as group_jobs.
+  """
+  from xfel.command_line.submit_job import do_submit_array
+
+  tasks = []
+  for j in group_jobs:
+    command, submit_path, stdoutdir, params, job_name = j.prepare_submit()
+    tasks.append((command, stdoutdir, job_name))
+
+  trial    = group_jobs[0].trial
+  rungroup = group_jobs[0].rungroup
+  common_dir = os.path.join(
+    app.params.output_folder,
+    "t%03d_rg%03d_array" % (trial.trial, rungroup.id)
+  )
+  if not os.path.exists(common_dir):
+    os.makedirs(common_dir)
+  array_submit_path = os.path.join(common_dir, "submit_array.sh")
+
+  return do_submit_array(tasks, array_submit_path, common_dir, app.params.mp)
+
+
 class _job(object):
   """Used to represent a job that may not have been submitted into the cluster or database yet"""
   def __init__(self, trial, rungroup, run, task=None, dataset=None, dataset_version=None):
@@ -1009,33 +1294,77 @@ def submit_all_jobs(app):
       for run in rungroup.runs:
         needed_jobs.append(_job(trial, rungroup, run))
 
-  for job in needed_jobs:
-    if _job.job_hash(job) in submitted_jobs:
-      continue
+  use_array = app.params.mp.method == 'slurm' and getattr(app.params.mp, 'use_slurm_array', False)
 
-    print("Submitting job: trial %d, rungroup %d, run %s"%(job.trial.trial, job.rungroup.id, job.run.run))
+  if use_array:
+    # Group unsubmitted indexing jobs by (trial_id, rungroup_id) and submit each group as
+    # a single Slurm job array (one array task per run).
+    from collections import defaultdict
+    rg_groups = defaultdict(list)
+    for job in needed_jobs:
+      if _job.job_hash(job) not in submitted_jobs:
+        rg_groups[(job.trial.id, job.rungroup.id)].append(job)
 
-    j = JobFactory.from_args(app,
-                             trial_id = job.trial.id,
-                             rungroup_id = job.rungroup.id,
-                             run_id = job.run.id,
-                             status = "SUBMITTED")
-    j.trial = job.trial; j.rungroup = job.rungroup; j.run = job.run
-    try:
-      j.submission_id = j.submit()
-    except Exception as e:
-      print("Couldn't submit job:", str(e))
-      j.status = "SUBMIT_FAIL"
-      raise
+    for (trial_id, rg_id), group in rg_groups.items():
+      first = group[0]
+      print("Submitting array job: trial %d, rungroup %d, %d run(s)" % (
+        first.trial.trial, first.rungroup.id, len(group)))
 
-    if app.params.mp.method == 'local': # only run one job at a time
-      return
+      db_jobs = []
+      for job in group:
+        j = JobFactory.from_args(app,
+                                 trial_id = job.trial.id,
+                                 rungroup_id = job.rungroup.id,
+                                 run_id = job.run.id,
+                                 status = "SUBMITTED")
+        j.trial = job.trial; j.rungroup = job.rungroup; j.run = job.run
+        db_jobs.append(j)
 
-    if app.params.mp.max_queued is not None:
-      running_jobs += 1
-      if running_jobs >= app.params.mp.max_queued:
-        print("Waiting for space in the queue to submit next job")
+      try:
+        sids = submit_indexing_jobs_as_array(db_jobs, app)
+      except Exception as e:
+        print("Couldn't submit array job:", str(e))
+        for j in db_jobs:
+          j.status = "SUBMIT_FAIL"
+        raise
+
+      for j, sid in zip(db_jobs, sids):
+        j.submission_id = sid
+
+      if app.params.mp.max_queued is not None:
+        running_jobs += len(db_jobs)
+        if running_jobs >= app.params.mp.max_queued:
+          print("Waiting for space in the queue to submit next job")
+          return
+
+  else:
+    for job in needed_jobs:
+      if _job.job_hash(job) in submitted_jobs:
+        continue
+
+      print("Submitting job: trial %d, rungroup %d, run %s"%(job.trial.trial, job.rungroup.id, job.run.run))
+
+      j = JobFactory.from_args(app,
+                               trial_id = job.trial.id,
+                               rungroup_id = job.rungroup.id,
+                               run_id = job.run.id,
+                               status = "SUBMITTED")
+      j.trial = job.trial; j.rungroup = job.rungroup; j.run = job.run
+      try:
+        j.submission_id = j.submit()
+      except Exception as e:
+        print("Couldn't submit job:", str(e))
+        j.status = "SUBMIT_FAIL"
+        raise
+
+      if app.params.mp.method == 'local': # only run one job at a time
         return
+
+      if app.params.mp.max_queued is not None:
+        running_jobs += 1
+        if running_jobs >= app.params.mp.max_queued:
+          print("Waiting for space in the queue to submit next job")
+          return
 
   datasets = app.get_all_datasets()
   for dataset_idx, dataset in enumerate(datasets):
